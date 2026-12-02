@@ -4,12 +4,7 @@
 provider discovery, authorization-code flows with PKCE, ID-token verification,
 UserInfo, token refresh, and RP-initiated logout.
 
-See the [API documentation](https://docs.rs/oidc4rs) for a quickstart and the
-[changelog](CHANGELOG.md) for user-facing changes.
-
-This checkout uses a pinned `jose4rs` Git revision via `[patch.crates-io]`.
-When using this checkout as a dependency, add the same patch at your workspace
-root until the required `jose4rs` API is available on crates.io.
+See the [API documentation](https://docs.rs/oidc4rs) for a quickstart.
 
 ## Cargo Features
 
