@@ -44,10 +44,13 @@
 //!
 //! # Protocol scope
 //!
-//! Supports authorization-code and refresh-token grants, asymmetric signed ID
-//! tokens, and plain JSON or asymmetric signed `UserInfo`. Encrypted JWTs,
-//! symmetric `HS*` JWT signatures, and `private_key_jwt` or `client_secret_jwt`
-//! client authentication are not supported.
+//! Supports authorization-code and refresh-token grants, token revocation,
+//! asymmetric signed ID tokens, plain JSON or asymmetric signed `UserInfo`,
+//! back-channel logout tokens, and `client_secret_basic`, `client_secret_post`,
+//! or `private_key_jwt` client authentication. [`apple`] generates Sign in with
+//! Apple client secrets, and [`client::Client::discover_multi_tenant`] supports
+//! Microsoft Entra ID multi-tenant authorities. Encrypted JWTs, symmetric `HS*`
+//! JWT signatures, and `client_secret_jwt` client authentication are not supported.
 //!
 //! # Cargo features
 //!
@@ -71,6 +74,7 @@ compile_error!(
     "no cryptography backend selected; enable exactly one of `aws-lc` (default) or `boring`"
 );
 
+pub mod apple;
 pub mod claims;
 pub mod client;
 pub mod error;
@@ -104,7 +108,9 @@ mod tests {
         assert_send_and_sync::<client::Client<dyn transport::http::AsyncHttpClient>>();
         assert_send_and_sync::<OidcError>();
         assert_send_and_sync::<token::IdTokenVerifier>();
+        assert_send_and_sync::<token::LogoutTokenVerifier>();
         assert_send_and_sync::<token::UserInfoVerifier>();
+        assert_send_and_sync::<flow::token::PrivateKeyJwt>();
         assert_send_and_sync::<dyn transport::http::AsyncHttpClient>();
         assert_send_and_sync::<dyn transport::kv::AsyncKvStore>();
         assert_send_and_sync::<transport::kv::InMemoryKvStore>();

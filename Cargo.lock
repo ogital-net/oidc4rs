@@ -722,9 +722,9 @@ dependencies = [
 
 [[package]]
 name = "jose4rs"
-version = "0.9.0"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fc5976f887bcd8bfc9e434a899b5acbcb0bf3e477c21383926da88333f69074"
+checksum = "0fa7f27ccacdbfc7609c850bfd572402ebb1afe0f3601fee8451f1646de5c412"
 dependencies = [
  "aws-lc-sys",
  "base64-simd",

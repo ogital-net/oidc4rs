@@ -2,7 +2,9 @@
 
 `oidc4rs` is an OpenID Connect relying-party library for Rust. It supports
 provider discovery, authorization-code flows with PKCE, ID-token verification,
-UserInfo, token refresh, and RP-initiated logout.
+UserInfo, token refresh and revocation, `private_key_jwt` client
+authentication, and RP-initiated and back-channel logout. It includes helpers
+for Sign in with Apple and Microsoft Entra ID multi-tenant sign-in.
 
 See the [API documentation](https://docs.rs/oidc4rs) for a quickstart.
 
@@ -55,16 +57,75 @@ Provider-specific form fields, such as Apple's first-sign-in `user` field, are
 ignored by the library. An app that needs them can read them separately from
 the same body and treat them as unverified profile data.
 
-## Client Secrets
+## Client Authentication
 
 Pass a fixed `ClientSecret` to `Client::discover` or `Client::from_parts`, or
 pass `None` for a public client. For rotating secrets, implement
 `ClientSecretProvider` and install it with `Client::with_client_secret_provider`
 and the client's registered token authentication method. The provider is
-called at code exchange and refresh, not when creating the authorization URL.
+called at code exchange, refresh, and revocation, not when creating the
+authorization URL.
 
-For Sign in with Apple, select `TokenAuthMethod::ClientSecretPost`. The provider
-can sign or return a cached JWT as the `ClientSecret`; the Services ID stays
-the `ClientId`. Keep the signing key and JWT expiry policy in your application.
+For Sign in with Apple, install `apple::AppleClientSecret` with
+`TokenAuthMethod::ClientSecretPost`. It signs the required ES256 client secret
+from your Team ID, Key ID, and `.p8` key for each request; the Services ID stays
+the `ClientId`.
+
+For `private_key_jwt`, create a `PrivateKeyJwt` from the client's private
+`JsonWebKey` and its registered signing algorithm, then install it with
+`Client::with_private_key_jwt`. A fresh client assertion is signed for each
+code exchange and refresh. Its audience is the issuer identifier by default;
+use `ClientAssertionAudience::TokenEndpoint` for providers that require the
+token endpoint URL.
+
+For Microsoft Entra ID certificate credentials, upload the certificate to the
+app registration and identify it with `PrivateKeyJwt::with_certificate`, which
+sends its SHA-256 thumbprint as `x5t#S256`. The PEM may contain both the
+certificate and the private key:
+
+```rust,ignore
+let pem = std::fs::read_to_string("entra-client.pem")?;
+let signer = PrivateKeyJwt::new(JsonWebKey::from_pem(&pem)?, "PS256")?
+    .with_certificate(&pem)?
+    .with_audience(ClientAssertionAudience::TokenEndpoint);
+let client = Client::discover(issuer, client_id, None, http)
+    .await?
+    .with_private_key_jwt(signer);
+```
+
+## Token Revocation
+
+`Client::revoke_refresh_token` and `Client::revoke_access_token` call the
+provider's RFC 7009 `revocation_endpoint` with the registered client
+authentication. Revoke the refresh token when a user disconnects the provider
+or deletes their account.
+
+## Provider Notes
+
+- Google advertises RFC 9207, so the default callback `iss` check applies. For
+    a refresh token, add `extra_param("access_type", "offline")` to the
+    authorization request.
+- Microsoft Entra ID and Apple do not send `iss` in callbacks. Give each its own
+    callback route and configure it with `Client::with_distinct_redirect_uri`.
+- For Microsoft `common` or `organizations`, use `Client::discover_multi_tenant`.
+    ID tokens from any tenant are accepted unless the verifier is restricted
+    with `IdTokenVerifier::with_allowed_tenants`; identify users by `tid` and
+    `sub`, not by email. For personal accounts only, discover the consumer tenant
+    issuer `https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0`.
+    Request `offline_access` for a refresh token. For certificate credentials,
+    see Client Authentication.
+- Apple requires `ResponseMode::FormPost` when requesting `name` or `email`.
+    It has no UserInfo endpoint, so read claims from the verified ID token.
+
+## Back-Channel Logout
+
+When a session is established, record the `sid` claim from the verified ID
+token with the RP session. In the back-channel logout route, accept a POST with
+`application/x-www-form-urlencoded` content, enforce a body size limit, and pass
+the raw body to `client.verify_backchannel_logout(body, &store)`. The store
+records each token's `jti` to reject replays. On success, end the sessions that
+match the returned `sid` or `sub` and respond with HTTP 200 and
+`Cache-Control: no-store`. Respond with HTTP 400 if the request or token is
+invalid.
 
 License: BSD-2-Clause.

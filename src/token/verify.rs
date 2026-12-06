@@ -4,6 +4,7 @@
 //! - signature via `JsonWebSignature::payload(&key)`
 //! - `alg` against the verifier's allow-list
 //! - `iss`, `aud`, `exp`, `iat`, `nbf` via `JwtConsumer`
+//! - `iss` against a Microsoft Entra ID tenant template using `tid`
 //! - additional `aud` values must be explicitly trusted
 //! - `azp` rule: when `aud` has multiple values, `azp` must equal the
 //!   configured client id
@@ -12,11 +13,12 @@
 //! - `auth_time` freshness when the request used `max_age`
 //! - unique JWKS verification key, with refresh on a `kid` miss
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use jose4rs::error::JoseError;
 use jose4rs::jwa::{AlgorithmConstraints, ConstraintType};
-use jose4rs::jwk::{AsyncHttpsJwks, JsonWebKey};
+use jose4rs::jwk::{AsyncHttpsJwks, AsyncJwksFetcher, JsonWebKey};
 use jose4rs::jws::{AlgorithmIdentifier, JsonWebSignature};
 use jose4rs::jwt::{InvalidJwtError, JwtClaims, JwtConsumerBuilder};
 use jose4rs::jwx::{HeaderParameter, JsonWebStructure as _};
@@ -86,6 +88,37 @@ pub const DEFAULT_ALLOWED_ALGS: &[&str] = &[
     "Ed25519",
 ];
 
+/// Placeholder in a Microsoft Entra ID multi-tenant issuer, such as
+/// `https://login.microsoftonline.com/{tenantid}/v2.0`. An ID token matches
+/// when the placeholder is replaced by its `tid` claim.
+pub const TENANT_ID_PLACEHOLDER: &str = "{tenantid}";
+
+/// Splits an issuer template around a single tenant placeholder.
+fn tenant_template(issuer: &str) -> Option<(&str, &str)> {
+    let (prefix, suffix) = issuer.split_once(TENANT_ID_PLACEHOLDER)?;
+    (!suffix.contains(TENANT_ID_PLACEHOLDER)).then_some((prefix, suffix))
+}
+
+/// Returns whether `issuer` is `template` with one path segment in place of
+/// the tenant placeholder.
+pub(crate) fn matches_tenant_template(template: &str, issuer: &str) -> bool {
+    tenant_template(template).is_some_and(|(prefix, suffix)| {
+        issuer
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .is_some_and(|tenant| !tenant.is_empty() && !tenant.contains('/'))
+    })
+}
+
+/// Microsoft tenant IDs are GUIDs.
+fn is_tenant_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
 /// Algorithms this RP does not accept for ID tokens or signed `UserInfo`:
 /// `none` (unsecured JWS) and the HS* family (symmetric; this RP has no
 /// path to supply the shared secret as a verification key).
@@ -104,6 +137,7 @@ pub struct IdTokenVerifier {
     algorithm_constraints: AlgorithmConstraints<AlgorithmIdentifier>,
     issued_at_window: Option<(Duration, Duration)>,
     required_acr_values: Option<Vec<String>>,
+    allowed_tenants: Option<Vec<String>>,
     clock_skew: Duration,
 }
 
@@ -111,6 +145,8 @@ impl IdTokenVerifier {
     /// Builds a standalone verifier with the supported asymmetric algorithm
     /// allow-list. Use [`Client::verifier`](crate::client::Client::verifier) for
     /// the registered algorithm or configure it with [`Self::with_allowed_algs`].
+    /// An issuer containing [`TENANT_ID_PLACEHOLDER`] accepts any tenant unless
+    /// restricted with [`Self::with_allowed_tenants`].
     pub fn new(expected_issuer: impl Into<String>, expected_audience: impl Into<String>) -> Self {
         Self::with_policy(
             expected_issuer.into(),
@@ -155,6 +191,7 @@ impl IdTokenVerifier {
             algorithm_constraints,
             issued_at_window: None,
             required_acr_values: None,
+            allowed_tenants: None,
             clock_skew: Duration::ZERO,
         }
     }
@@ -191,7 +228,7 @@ impl IdTokenVerifier {
         self
     }
 
-    /// Bounds `iat` relative to the current time, with whole-second precision.
+    /// Bounds `iat` relative to the current time.
     /// By default there is no age limit. `VerifyContext::clock_skew` is not
     /// added to these bounds; include any desired leeway here.
     #[must_use]
@@ -204,7 +241,8 @@ impl IdTokenVerifier {
         self
     }
 
-    /// Returns the issuer identifier expected in `iss`.
+    /// Returns the issuer identifier expected in `iss`, which may be a tenant
+    /// template containing [`TENANT_ID_PLACEHOLDER`].
     #[must_use]
     pub fn issuer(&self) -> &str {
         &self.expected_issuer
@@ -238,6 +276,35 @@ impl IdTokenVerifier {
         self
     }
 
+    /// Requires the Microsoft Entra ID `tid` claim to match one of `tenants`,
+    /// compared case-insensitively. An empty list rejects every token.
+    #[must_use]
+    pub fn with_allowed_tenants(mut self, tenants: impl IntoIterator<Item = String>) -> Self {
+        self.allowed_tenants = Some(tenants.into_iter().collect());
+        self
+    }
+
+    /// Resolves the exact issuer for `claims`, applying the tenant policy.
+    fn expected_issuer_for(&self, claims: &JwtClaims) -> Result<Cow<'_, str>, InvalidJwtError> {
+        let tenant = claims.string_claim("tid");
+        if let Some(allowed) = &self.allowed_tenants
+            && !tenant.is_some_and(|tenant| {
+                allowed
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(tenant))
+            })
+        {
+            return Err(InvalidJwtError::new("ID token tenant is not allowed"));
+        }
+        let Some((prefix, suffix)) = tenant_template(&self.expected_issuer) else {
+            return Ok(Cow::Borrowed(&self.expected_issuer));
+        };
+        let tenant = tenant
+            .filter(|tenant| is_tenant_id(tenant))
+            .ok_or_else(|| InvalidJwtError::new("tid must be a tenant ID"))?;
+        Ok(Cow::Owned(format!("{prefix}{tenant}{suffix}")))
+    }
+
     /// Returns the configured allow-list as a borrowed slice of
     /// `String`. Intended for inspection and tests; the verifier
     /// itself owns the canonical list.
@@ -254,10 +321,10 @@ impl IdTokenVerifier {
     ///
     /// # Panics
     /// See [`Self::verify_compact`] for the cryptographic backend failure case.
-    pub async fn verify(
+    pub async fn verify<F: AsyncJwksFetcher + Clone>(
         &self,
         token: &IdToken,
-        jwks: &AsyncHttpsJwks,
+        jwks: &AsyncHttpsJwks<F>,
         ctx: &VerifyContext,
     ) -> Result<JwtClaims, OidcError> {
         self.verify_compact(&token.raw, jwks, ctx).await
@@ -280,14 +347,14 @@ impl IdTokenVerifier {
     ///
     /// # Panics
     /// Panics if the cryptographic backend cannot compute the access-token hash.
-    pub async fn verify_compact(
+    pub async fn verify_compact<F: AsyncJwksFetcher + Clone>(
         &self,
         raw: &str,
-        jwks: &AsyncHttpsJwks,
+        jwks: &AsyncHttpsJwks<F>,
         ctx: &VerifyContext,
     ) -> Result<JwtClaims, OidcError> {
         let mut jws = parse_jwt_jws(raw)?;
-        check_jwt_type(raw)?;
+        check_jwt_type(raw, None)?;
         let alg = check_alg(&jws, &self.algorithm_constraints)?;
         jws.set_algorithm_constraints(&self.algorithm_constraints);
 
@@ -345,11 +412,11 @@ impl IdTokenVerifier {
     ///
     /// # Panics
     /// See [`Self::verify_compact`] for the cryptographic backend failure case.
-    pub async fn verify_refresh_response(
+    pub async fn verify_refresh_response<F: AsyncJwksFetcher + Clone>(
         &self,
         response: &TokenResponse,
         original: &JwtClaims,
-        jwks: &AsyncHttpsJwks,
+        jwks: &AsyncHttpsJwks<F>,
     ) -> Result<Option<JwtClaims>, OidcError> {
         let Some(raw) = response.id_token() else {
             return Ok(None);
@@ -395,7 +462,13 @@ pub(crate) fn permit_algorithms(
     AlgorithmConstraints::new(ConstraintType::Permit, supported)
 }
 
-pub(crate) fn check_jwt_type(raw: &str) -> Result<(), InvalidJwtError> {
+/// Accepts an absent `typ`, `JWT`, or `explicit_type`, each with an optional
+/// `application/` prefix.
+pub(crate) fn check_jwt_type(
+    raw: &str,
+    explicit_type: Option<&str>,
+) -> Result<(), InvalidJwtError> {
+    const MEDIA_TYPE_PREFIX: &str = "application/";
     let (protected, _) = raw
         .split_once('.')
         .ok_or_else(|| InvalidJwtError::new("missing JWT header"))?;
@@ -406,7 +479,12 @@ pub(crate) fn check_jwt_type(raw: &str) -> Result<(), InvalidJwtError> {
         serde_json::from_slice(&decoded).map_err(|_| InvalidJwtError::new("invalid JWT header"))?;
     if let Some(typ) = header.get("typ")
         && !typ.as_str().is_some_and(|typ| {
-            typ.eq_ignore_ascii_case("JWT") || typ.eq_ignore_ascii_case("application/jwt")
+            let typ = typ
+                .get(..MEDIA_TYPE_PREFIX.len())
+                .filter(|prefix| prefix.eq_ignore_ascii_case(MEDIA_TYPE_PREFIX))
+                .map_or(typ, |_| &typ[MEDIA_TYPE_PREFIX.len()..]);
+            typ.eq_ignore_ascii_case("JWT")
+                || explicit_type.is_some_and(|expected| typ.eq_ignore_ascii_case(expected))
         })
     {
         return Err(InvalidJwtError::new("unexpected JWT type"));
@@ -477,8 +555,8 @@ fn check_refresh_continuity(original: &JwtClaims, refreshed: &JwtClaims) -> Resu
 }
 
 /// Requires exactly one compatible key, refreshing the JWKS on a `kid` miss.
-pub(crate) async fn resolve_key(
-    jwks: &AsyncHttpsJwks,
+pub(crate) async fn resolve_key<F: AsyncJwksFetcher + Clone>(
+    jwks: &AsyncHttpsJwks<F>,
     kid: Option<&str>,
     alg: AlgorithmIdentifier,
 ) -> Result<JsonWebKey, OidcError> {
@@ -504,20 +582,20 @@ fn verify_signature_and_claims(
         }
         error => OidcError::Jose(error),
     })?;
+    let claims = JwtClaims::parse(payload_bytes).map_err(InvalidJwtError::from)?;
+    let expected_issuer = verifier.expected_issuer_for(&claims)?;
     let mut builder = JwtConsumerBuilder::new()
-        .set_expected_issuer(&verifier.expected_issuer)
+        .set_expected_issuer(&expected_issuer)
         .set_expected_audience(true, false, &[verifier.expected_audience.as_str()])
         .set_require_subject()
         .set_require_issued_at()
         .set_require_expiration_time()
         .set_allowed_clock_skew(ctx.clock_skew.unwrap_or(verifier.clock_skew));
     if let Some((allowed_future, allowed_past)) = verifier.issued_at_window {
-        builder = builder.set_issued_at_restrictions(
-            i64::try_from(allowed_future.as_secs()).unwrap_or(i64::MAX),
-            i64::try_from(allowed_past.as_secs()).unwrap_or(i64::MAX),
-        );
+        builder = builder.set_issued_at_restrictions(allowed_future, allowed_past);
     }
-    Ok(builder.build().process_to_claims(payload_bytes)?)
+    builder.build().validate(&claims)?;
+    Ok(claims)
 }
 
 /// Enforces OIDC audience trust and this verifier's strict `azp` policy.
@@ -760,15 +838,18 @@ mod tests {
         }
     }
 
-    fn build_jwks(jwk: &JsonWebKey) -> AsyncHttpsJwks {
+    fn build_jwks(jwk: &JsonWebKey) -> AsyncHttpsJwks<Arc<StaticJwks>> {
         build_jwks_from_keys(std::slice::from_ref(jwk))
     }
 
-    fn build_jwks_from_keys(keys: &[JsonWebKey]) -> AsyncHttpsJwks {
-        let fetcher: Arc<dyn AsyncJwksFetcher> = Arc::new(StaticJwks {
-            body: jwks_body(keys),
-        });
-        AsyncHttpsJwks::new("https://idp.example.com/jwks", fetcher)
+    // Uses a concrete fetcher type to cover non-erased `AsyncHttpsJwks<F>`.
+    fn build_jwks_from_keys(keys: &[JsonWebKey]) -> AsyncHttpsJwks<Arc<StaticJwks>> {
+        AsyncHttpsJwks::new(
+            "https://idp.example.com/jwks",
+            Arc::new(StaticJwks {
+                body: jwks_body(keys),
+            }),
+        )
     }
 
     fn sign_id_token(priv_key: &RsaPrivateKey, claims: &serde_json::Value) -> String {
@@ -913,6 +994,89 @@ mod tests {
             .verify_compact(&token, &jwks, &ctx)
             .await;
         assert!(matches!(result, Err(OidcError::UnsupportedAlgorithm(_))));
+    }
+
+    #[test]
+    fn tenant_template_matches_one_path_segment() {
+        let template = "https://login.microsoftonline.com/{tenantid}/v2.0";
+        for issuer in [
+            "https://login.microsoftonline.com/common/v2.0",
+            "https://login.microsoftonline.com/organizations/v2.0",
+        ] {
+            assert!(matches_tenant_template(template, issuer), "{issuer}");
+        }
+        for issuer in [
+            "https://login.microsoftonline.com//v2.0",
+            "https://login.microsoftonline.com/a/b/v2.0",
+            "https://login.microsoftonline.com/common/v1.0",
+            "https://evil.example.com/common/v2.0",
+        ] {
+            assert!(!matches_tenant_template(template, issuer), "{issuer}");
+        }
+        assert!(!matches_tenant_template(
+            "https://idp.example.com",
+            "https://idp.example.com"
+        ));
+    }
+
+    #[tokio::test]
+    async fn tenant_template_issuer_requires_the_token_tenant() {
+        const TENANT: &str = "72f988bf-86f1-41af-91ab-2d7cd011db47";
+        const OTHER: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
+        let alg = AlgorithmIdentifier::EcdsaUsingP256CurveAndSha256;
+        let mut key = JsonWebKeyGenerator::for_signature(alg).generate().unwrap();
+        key.set_key_id(KID);
+        let jwks = build_jwks(&key);
+        let iat = now();
+        let sign = |iss: &str, tid: Option<&str>| {
+            let mut claims = json!({
+                "iss": iss,
+                "aud": "my-client",
+                "sub": "user-1",
+                "exp": iat + 3600,
+                "iat": iat,
+            });
+            if let Some(tid) = tid {
+                claims["tid"] = json!(tid);
+            }
+            let mut jws = JsonWebSignature::new();
+            jws.set_algorithm(alg);
+            jws.set_header(HeaderParameter::KeyId, KID);
+            jws.set_payload(claims.to_string());
+            jws.compact_serialization(&key).unwrap()
+        };
+        let issuer = |tenant: &str| format!("https://login.microsoftonline.com/{tenant}/v2.0");
+        let verifier = IdTokenVerifier::new(issuer(TENANT_ID_PLACEHOLDER), "my-client")
+            .with_allowed_algs(["ES256".to_owned()]);
+        let ctx = VerifyContext::without_nonce();
+
+        let claims = verifier
+            .verify_compact(&sign(&issuer(TENANT), Some(TENANT)), &jwks, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(claims.string_claim("tid"), Some(TENANT));
+        for (iss, tid) in [
+            (issuer(OTHER), Some(TENANT)),
+            (issuer(TENANT), None),
+            (issuer("common"), Some("common")),
+            (issuer(TENANT_ID_PLACEHOLDER), Some(TENANT)),
+        ] {
+            let result = verifier.verify_compact(&sign(&iss, tid), &jwks, &ctx).await;
+            assert!(
+                matches!(result, Err(OidcError::InvalidIdToken(_))),
+                "{iss} {tid:?}"
+            );
+        }
+
+        let restricted = verifier.with_allowed_tenants([OTHER.to_owned()]);
+        let result = restricted
+            .verify_compact(&sign(&issuer(TENANT), Some(TENANT)), &jwks, &ctx)
+            .await;
+        assert!(matches!(result, Err(OidcError::InvalidIdToken(_))));
+        restricted
+            .verify_compact(&sign(&issuer(OTHER), Some(OTHER)), &jwks, &ctx)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1139,7 +1303,7 @@ mod tests {
     fn explicitly_non_string_jwt_type_is_invalid() {
         let header =
             base64_simd::URL_SAFE_NO_PAD.encode_to_string(br#"{"alg":"RS256","typ":null}"#);
-        assert!(check_jwt_type(&format!("{header}.payload.signature")).is_err());
+        assert!(check_jwt_type(&format!("{header}.payload.signature"), None).is_err());
     }
 
     #[tokio::test]
@@ -1567,6 +1731,7 @@ mod tests {
             userinfo_endpoint: None,
             jwks_uri: JwksUrl::from_str("https://idp.example.com/jwks").unwrap(),
             end_session_endpoint: None,
+            revocation_endpoint: None,
             registration_endpoint: None,
             scopes_supported: None,
             response_types_supported: vec!["code".into()],

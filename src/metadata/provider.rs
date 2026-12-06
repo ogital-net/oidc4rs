@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{AuthUrl, EndSessionUrl, IssuerUrl, JwksUrl, Scope, TokenUrl, UserInfoUrl};
+use crate::types::{
+    AuthUrl, EndSessionUrl, IssuerUrl, JwksUrl, RevocationUrl, Scope, TokenUrl, UserInfoUrl,
+};
 
 /// Discovery document describing the provider's endpoints and capabilities.
 /// Call [`Self::validate`] before using manually loaded metadata.
@@ -27,6 +29,10 @@ pub struct ProviderMetadata {
     /// Endpoint for relying-party-initiated logout, if advertised.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_session_endpoint: Option<EndSessionUrl>,
+
+    /// Token revocation endpoint (RFC 7009), if advertised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_endpoint: Option<RevocationUrl>,
 
     /// Dynamic client registration endpoint, if advertised.
     #[serde(default, skip_serializing_if = "Option::is_none")]

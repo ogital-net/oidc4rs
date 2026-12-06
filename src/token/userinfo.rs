@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use jose4rs::error::JoseError;
 use jose4rs::jwa::AlgorithmConstraints;
-use jose4rs::jwk::AsyncHttpsJwks;
+use jose4rs::jwk::{AsyncHttpsJwks, AsyncJwksFetcher};
 use jose4rs::jws::AlgorithmIdentifier;
 use jose4rs::jwt::{InvalidJwtError, JwtConsumerBuilder};
 use jose4rs::jwx::JsonWebStructure as _;
@@ -107,13 +107,13 @@ impl UserInfoVerifier {
         &self.allowed_algs
     }
 
-    async fn verify(
+    async fn verify<F: AsyncJwksFetcher + Clone>(
         &self,
         compact_jws: &str,
-        jwks: &AsyncHttpsJwks,
+        jwks: &AsyncHttpsJwks<F>,
     ) -> Result<UserInfo, OidcError> {
         let mut jws = parse_jwt_jws(compact_jws)?;
-        check_jwt_type(compact_jws).map_err(OidcError::InvalidUserInfoJwt)?;
+        check_jwt_type(compact_jws, None).map_err(OidcError::InvalidUserInfoJwt)?;
         let alg = check_alg(&jws, &self.algorithm_constraints)?;
         jws.set_algorithm_constraints(&self.algorithm_constraints);
         let key = resolve_key(jwks, jws.key_id_header_value(), alg).await?;
@@ -245,10 +245,10 @@ impl UserInfo {
     /// allowed, its verification key cannot be resolved, or its signature or
     /// claims fail validation. Returns [`OidcError::Json`] if the verified
     /// payload cannot be deserialized as [`UserInfo`].
-    pub async fn from_signed_jwt(
+    pub async fn from_signed_jwt<F: AsyncJwksFetcher + Clone>(
         compact_jws: &str,
         verifier: &UserInfoVerifier,
-        jwks: &AsyncHttpsJwks,
+        jwks: &AsyncHttpsJwks<F>,
     ) -> Result<Self, OidcError> {
         verifier.verify(compact_jws, jwks).await
     }

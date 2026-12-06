@@ -194,6 +194,11 @@ https_url_newtype!(
     #[derive(Debug)]
     JwksUrl
 );
+https_url_newtype!(
+    /// Token revocation endpoint URL (RFC 7009).
+    #[derive(Debug)]
+    RevocationUrl
+);
 
 impl fmt::Debug for EndSessionUrl {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -365,6 +370,7 @@ mod tests {
         assert!(url.parse::<JwksUrl>().is_err());
         assert!(url.parse::<UserInfoUrl>().is_err());
         assert!(url.parse::<EndSessionUrl>().is_err());
+        assert!(url.parse::<RevocationUrl>().is_err());
     }
 
     #[test]

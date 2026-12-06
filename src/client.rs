@@ -1,7 +1,7 @@
 //! `Client` -- the high-level entry point for an OIDC relying party.
 
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::lock::Mutex as AsyncMutex;
 use jose4rs::jwk::{AsyncHttpsJwks, AsyncJwksFetcher, FetchResponse};
@@ -13,15 +13,19 @@ use crate::flow::callback::{
     AuthorizationResponse, CallbackError, parse_authorization_response, parse_form_post_response,
 };
 use crate::flow::token::{
-    BuiltTokenRequest, CodeTokenRequest, RefreshTokenRequest, TokenAuthMethod,
+    BuiltTokenRequest, CodeTokenRequest, PrivateKeyJwt, RefreshTokenRequest, TokenAuthMethod,
+    revocation_request,
 };
 use crate::metadata::{CachePolicy, ProviderMetadata};
+use crate::token::logout::{LogoutToken, LogoutTokenVerifier, parse_backchannel_logout_request};
 use crate::token::response::{IdToken, TokenResponse};
 use crate::token::userinfo::{UserInfo, UserInfoVerifier};
 use crate::token::verify::{DEFAULT_ALLOWED_ALGS, IdTokenVerifier};
 use crate::transport::http::{AsyncHttpClient, BoxFuture, HttpMethod, HttpRequest};
 use crate::transport::kv::AsyncKvStore;
-use crate::types::{AccessToken, ClientId, ClientSecret, RedirectUrl, RefreshToken, Scope};
+use crate::types::{
+    AccessToken, ClientId, ClientSecret, IssuerUrl, RedirectUrl, RefreshToken, Scope,
+};
 
 /// Default metadata freshness when discovery supplies no cache lifetime.
 pub const DEFAULT_METADATA_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -70,8 +74,12 @@ impl ClientSecretProvider for StaticClientSecretProvider {
 pub struct Client<H: AsyncHttpClient + ?Sized> {
     provider: RwLock<ProviderState>,
     metadata_refresh_lock: AsyncMutex<()>,
+    /// Issuer that locates discovery; the metadata issuer may be a tenant template.
+    authority: IssuerUrl,
+    multi_tenant: bool,
     pub(crate) client_id: ClientId,
     client_secret_provider: Option<Arc<dyn ClientSecretProvider>>,
+    private_key_jwt: Option<PrivateKeyJwt>,
     token_auth_method: Option<TokenAuthMethod>,
     id_token_signing_alg: &'static str,
     userinfo_signing_alg: Option<&'static str>,
@@ -167,12 +175,47 @@ impl<H: AsyncHttpClient + ?Sized + 'static> Client<H> {
     /// Propagates discovery errors from [`crate::metadata::discover`] and
     /// returns [`OidcError::Jose`] if the initial JWKS cannot be loaded.
     pub async fn discover(
-        issuer: crate::types::IssuerUrl,
+        issuer: IssuerUrl,
         client_id: ClientId,
         client_secret: Option<ClientSecret>,
         http: Arc<H>,
     ) -> Result<Self, OidcError> {
-        let discovered = crate::metadata::discover_with_cache(issuer, http.as_ref()).await?;
+        Self::discover_with(issuer, false, client_id, client_secret, http).await
+    }
+
+    /// Like [`Self::discover`], for a Microsoft Entra ID multi-tenant authority
+    /// such as `https://login.microsoftonline.com/common/v2.0` or
+    /// `.../organizations/v2.0`.
+    ///
+    /// These authorities publish the issuer template
+    /// `https://login.microsoftonline.com/{tenantid}/v2.0`, and ID tokens are
+    /// accepted from any tenant whose issuer matches it with the token's `tid`.
+    /// To restrict tenants, verify with a [`Self::verifier`] configured by
+    /// [`IdTokenVerifier::with_allowed_tenants`]. For personal Microsoft
+    /// accounts only, use [`Self::discover`] with the consumer tenant issuer
+    /// `https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0`.
+    ///
+    /// # Errors
+    /// Same as [`Self::discover`].
+    pub async fn discover_multi_tenant(
+        authority: IssuerUrl,
+        client_id: ClientId,
+        client_secret: Option<ClientSecret>,
+        http: Arc<H>,
+    ) -> Result<Self, OidcError> {
+        Self::discover_with(authority, true, client_id, client_secret, http).await
+    }
+
+    async fn discover_with(
+        authority: IssuerUrl,
+        multi_tenant: bool,
+        client_id: ClientId,
+        client_secret: Option<ClientSecret>,
+        http: Arc<H>,
+    ) -> Result<Self, OidcError> {
+        let discovered =
+            crate::metadata::discover_with_cache(authority.clone(), http.as_ref(), multi_tenant)
+                .await?;
         let (refresh_after, stale_until, stale_on_error) = metadata_cache_deadlines(
             discovered.cache_policy(
                 DEFAULT_METADATA_REFRESH_INTERVAL,
@@ -198,8 +241,11 @@ impl<H: AsyncHttpClient + ?Sized + 'static> Client<H> {
                 metadata_retain_on_error: DEFAULT_METADATA_RETAIN_ON_ERROR,
             }),
             metadata_refresh_lock: AsyncMutex::new(()),
+            authority,
+            multi_tenant,
             client_id,
             client_secret_provider: client_secret.map(static_secret_provider),
+            private_key_jwt: None,
             token_auth_method: None,
             id_token_signing_alg: "RS256",
             userinfo_signing_alg: None,
@@ -227,6 +273,7 @@ impl<H: AsyncHttpClient + ?Sized + 'static> Client<H> {
         metadata.validate()?;
         let fetcher: Arc<dyn AsyncJwksFetcher> = Arc::new(HttpJwksFetcher { http: http.clone() });
         let jwks = AsyncHttpsJwks::new(metadata.jwks_uri.as_url().as_str(), fetcher);
+        let authority = metadata.issuer.clone();
 
         Ok(Self {
             provider: RwLock::new(ProviderState {
@@ -241,8 +288,11 @@ impl<H: AsyncHttpClient + ?Sized + 'static> Client<H> {
                 metadata_retain_on_error: DEFAULT_METADATA_RETAIN_ON_ERROR,
             }),
             metadata_refresh_lock: AsyncMutex::new(()),
+            authority,
+            multi_tenant: false,
             client_id,
             client_secret_provider: client_secret.map(static_secret_provider),
+            private_key_jwt: None,
             token_auth_method: None,
             id_token_signing_alg: "RS256",
             userinfo_signing_alg: None,
@@ -282,14 +332,22 @@ impl<H: AsyncHttpClient + ?Sized + 'static> Client<H> {
     /// discovery list. By default, clients with a secret use
     /// `client_secret_basic` and public clients use `none`.
     ///
-    /// Secret-based methods require a client secret; `none` requires a
-    /// client configured without a secret provider.
+    /// Secret-based methods require a client secret, `private_key_jwt` requires
+    /// [`with_private_key_jwt`](Self::with_private_key_jwt), and `none` requires
+    /// a client configured without credentials.
     ///
     /// # Errors
     /// Returns [`OidcError::InvalidAuthorizationRequest`] if the method does not
     /// match the client's credential configuration.
     pub fn with_token_auth_method(mut self, method: TokenAuthMethod) -> Result<Self, OidcError> {
-        if self.client_secret_provider.is_some() != (method != TokenAuthMethod::None) {
+        let has_secret = self.client_secret_provider.is_some();
+        let has_key = self.private_key_jwt.is_some();
+        let compatible = match method {
+            TokenAuthMethod::ClientSecretBasic | TokenAuthMethod::ClientSecretPost => has_secret,
+            TokenAuthMethod::PrivateKeyJwt => has_key,
+            TokenAuthMethod::None => !has_secret && !has_key,
+        };
+        if !compatible {
             return Err(OidcError::InvalidAuthorizationRequest(format!(
                 "{} does not match the client's credential configuration",
                 method.as_str()
@@ -300,17 +358,30 @@ impl<H: AsyncHttpClient + ?Sized + 'static> Client<H> {
     }
 
     /// Configures a secret provider and the token endpoint authentication method
-    /// registered for this client. Replaces any previously configured secret.
+    /// registered for this client. Replaces any previously configured secret or
+    /// private key.
     ///
     /// # Errors
-    /// Returns [`OidcError::InvalidAuthorizationRequest`] if `method` is `none`.
+    /// Returns [`OidcError::InvalidAuthorizationRequest`] if `method` is not
+    /// `client_secret_basic` or `client_secret_post`.
     pub fn with_client_secret_provider(
         mut self,
         method: TokenAuthMethod,
         provider: Arc<dyn ClientSecretProvider>,
     ) -> Result<Self, OidcError> {
         self.client_secret_provider = Some(provider);
+        self.private_key_jwt = None;
         self.with_token_auth_method(method)
+    }
+
+    /// Authenticates code exchange and refresh with `private_key_jwt`, signing a
+    /// fresh client assertion for each request. Replaces any configured secret.
+    #[must_use]
+    pub fn with_private_key_jwt(mut self, key: PrivateKeyJwt) -> Self {
+        self.client_secret_provider = None;
+        self.private_key_jwt = Some(key);
+        self.token_auth_method = Some(TokenAuthMethod::PrivateKeyJwt);
+        self
     }
 
     fn token_auth_method(&self) -> TokenAuthMethod {
@@ -327,6 +398,13 @@ impl<H: AsyncHttpClient + ?Sized + 'static> Client<H> {
             Some(provider) => provider.client_secret().await.map(Some),
             None => Ok(None),
         }
+    }
+
+    fn client_assertion(&self, metadata: &ProviderMetadata) -> Result<Option<String>, OidcError> {
+        self.private_key_jwt
+            .as_ref()
+            .map(|key| key.assertion(&self.client_id, metadata))
+            .transpose()
     }
 
     /// Allows clock skew when verifying tokens and accepting future-dated
@@ -355,7 +433,7 @@ impl<H: AsyncHttpClient + ?Sized + 'static> Client<H> {
     /// verifications performed by this `Client`; callers performing
     /// bearer-access-token verification (or any other JWS check)
     /// against the same OP should pass this same cache to
-    /// `jose4rs::jwk::AsyncHttpsJwks::select_verification_key` so
+    /// `jose4rs::jwk::AsyncHttpsJwks::select_unique_verification_key` so
     /// key fetches, `kid` lookups, and `Cache-Control` honoring are
     /// amortized across the process.
     ///
@@ -524,8 +602,9 @@ impl<H: AsyncHttpClient + ?Sized + 'static> Client<H> {
         current: ProviderState,
     ) -> Result<Arc<ProviderMetadata>, OidcError> {
         let discovered = crate::metadata::discover_with_cache(
-            current.metadata.issuer.clone(),
+            self.authority.clone(),
             self.http.as_ref(),
+            self.multi_tenant,
         )
         .await?;
         let jwks = if discovered.metadata.jwks_uri == current.metadata.jwks_uri {
@@ -766,11 +845,12 @@ impl<H: AsyncHttpClient + ?Sized + 'static> Client<H> {
 
     /// Begins an authorization-code token exchange. `code` is the
     /// short-lived authorization code from the OP callback. Resolves the
-    /// configured secret, if any, without sending a token request.
+    /// configured secret or signs a client assertion, without sending a token
+    /// request.
     ///
     /// # Errors
-    /// Propagates errors from the secret provider. Request validation occurs
-    /// in [`CodeTokenRequest::build`].
+    /// Propagates errors from the secret provider or assertion signing. Request
+    /// validation occurs in [`CodeTokenRequest::build`].
     pub async fn exchange_code(&self, code: String) -> Result<CodeTokenRequest, OidcError> {
         let metadata = self.metadata();
         self.exchange_code_with_metadata(code, &metadata).await
@@ -781,13 +861,17 @@ impl<H: AsyncHttpClient + ?Sized + 'static> Client<H> {
         code: String,
         metadata: &ProviderMetadata,
     ) -> Result<CodeTokenRequest, OidcError> {
-        Ok(CodeTokenRequest::new(
+        let request = CodeTokenRequest::new(
             metadata.token_endpoint.clone(),
             self.client_id().clone(),
             self.resolve_client_secret().await?,
             code,
             Some(self.token_auth_method()),
-        ))
+        );
+        Ok(match self.client_assertion(metadata)? {
+            Some(assertion) => request.client_assertion(assertion),
+            None => request,
+        })
     }
 
     /// Requires signed `UserInfo` using the `userinfo_signed_response_alg`
@@ -911,28 +995,81 @@ impl<H: AsyncHttpClient + ?Sized + 'static> Client<H> {
         post_token_request(self.http.as_ref(), &request.build()?).await
     }
 
-    /// Begins a refresh-token grant. Resolves the configured secret, if any,
-    /// without sending a token request. See [`RefreshTokenRequest`] for
-    /// customization (scope, auth method).
+    /// Revokes a refresh token at the provider's `revocation_endpoint`
+    /// (RFC 7009) using the registered client authentication. Providers
+    /// typically also revoke access tokens issued from it.
+    ///
+    /// # Errors
+    /// Returns [`OidcError::InvalidMetadata`] if the provider does not advertise
+    /// a revocation endpoint, [`OidcError::TokenRevocation`] if it rejects the
+    /// request, or errors from metadata refresh, client authentication, or the
+    /// transport.
+    pub async fn revoke_refresh_token(&self, token: &RefreshToken) -> Result<(), OidcError> {
+        self.revoke_token(token.as_str(), "refresh_token").await
+    }
+
+    /// Revokes an access token at the provider's `revocation_endpoint`
+    /// (RFC 7009). Not every provider supports revoking access tokens.
+    ///
+    /// # Errors
+    /// Same as [`Self::revoke_refresh_token`].
+    pub async fn revoke_access_token(&self, token: &AccessToken) -> Result<(), OidcError> {
+        self.revoke_token(token.as_str(), "access_token").await
+    }
+
+    async fn revoke_token(&self, token: &str, token_type_hint: &str) -> Result<(), OidcError> {
+        let metadata = self.refresh_metadata_if_stale().await?;
+        let endpoint = metadata.revocation_endpoint.as_ref().ok_or_else(|| {
+            OidcError::InvalidMetadata("provider metadata missing revocation_endpoint".into())
+        })?;
+        let client_secret = self.resolve_client_secret().await?;
+        let request = revocation_request(
+            endpoint,
+            token,
+            token_type_hint,
+            self.token_auth_method(),
+            &self.client_id,
+            client_secret.as_ref(),
+            self.client_assertion(&metadata)?.as_deref(),
+        )?;
+        let response = self.http.execute(request).await?;
+        if response.status != 200 {
+            let (error, error_description) = parse_oauth_error(&response);
+            return Err(OidcError::TokenRevocation {
+                status: response.status,
+                error,
+                error_description,
+            });
+        }
+        Ok(())
+    }
+
+    /// Begins a refresh-token grant. Resolves the configured secret or signs a
+    /// client assertion, without sending a token request. See
+    /// [`RefreshTokenRequest`] for customization (scope, auth method).
     /// After sending the request, use
     /// [`IdTokenVerifier::verify_refresh_response`] to verify any returned
     /// ID token against the original authentication before using its claims.
     ///
     /// # Errors
-    /// Propagates errors from the secret provider. Request validation occurs
-    /// in [`RefreshTokenRequest::build`].
+    /// Propagates errors from the secret provider or assertion signing. Request
+    /// validation occurs in [`RefreshTokenRequest::build`].
     pub async fn exchange_refresh_token(
         &self,
         refresh_token: RefreshToken,
     ) -> Result<RefreshTokenRequest, OidcError> {
         let metadata = self.metadata();
-        Ok(RefreshTokenRequest::new(
+        let request = RefreshTokenRequest::new(
             metadata.token_endpoint.clone(),
             self.client_id().clone(),
             self.resolve_client_secret().await?,
             refresh_token,
             Some(self.token_auth_method()),
-        ))
+        );
+        Ok(match self.client_assertion(&metadata)? {
+            Some(assertion) => request.client_assertion(assertion),
+            None => request,
+        })
     }
 
     /// Sets the `id_token_signed_response_alg` registered for this client.
@@ -959,6 +1096,57 @@ impl<H: AsyncHttpClient + ?Sized + 'static> Client<H> {
         IdTokenVerifier::new(metadata.issuer.as_str(), self.client_id().as_str())
             .with_allowed_algs([self.id_token_signing_alg.to_owned()])
             .with_clock_skew(self.clock_skew)
+    }
+
+    /// Builds a back-channel logout token verifier for this client's issuer,
+    /// audience, and registered ID-token signing algorithm.
+    pub fn logout_token_verifier(&self) -> LogoutTokenVerifier {
+        let metadata = self.metadata();
+        LogoutTokenVerifier::new(metadata.issuer.as_str(), self.client_id().as_str())
+            .with_allowed_algs([self.id_token_signing_alg.to_owned()])
+            .with_clock_skew(self.clock_skew)
+    }
+
+    /// Verifies an `OpenID` Connect Back-Channel Logout 1.0 request.
+    ///
+    /// Pass the raw body of the provider's POST with content type
+    /// `application/x-www-form-urlencoded`, after applying a body size limit.
+    /// The logout token is checked with [`Self::logout_token_verifier`], and its
+    /// issuer and `jti` are recorded in `kv` until it expires so that a replay
+    /// is rejected. On success, end the RP sessions that match the token's `sid`
+    /// or `sub`, then respond with HTTP 200 and `Cache-Control: no-store`.
+    /// Respond with HTTP 400 if the request or token is invalid.
+    ///
+    /// # Errors
+    /// Returns errors from [`parse_backchannel_logout_request`], metadata
+    /// refresh, and [`LogoutTokenVerifier::verify`]. Returns
+    /// [`OidcError::LogoutTokenReplayed`] for a token that was already accepted,
+    /// or [`OidcError::Kv`] if the store fails.
+    pub async fn verify_backchannel_logout(
+        &self,
+        body: &[u8],
+        kv: &dyn AsyncKvStore,
+    ) -> Result<LogoutToken, OidcError> {
+        let raw = parse_backchannel_logout_request(body)?;
+        self.refresh_metadata_if_stale().await?;
+        let token = self
+            .logout_token_verifier()
+            .verify(&raw, &self.jwks())
+            .await?;
+        // Remember the jti for as long as the token could still be accepted.
+        let ttl = token
+            .expires_at()
+            .checked_add(self.clock_skew)
+            .and_then(|deadline| deadline.duration_since(SystemTime::now()).ok())
+            .unwrap_or_default()
+            .max(Duration::from_secs(1));
+        if !kv
+            .put_if_absent(&token.replay_key(), b"1".to_vec(), ttl)
+            .await?
+        {
+            return Err(OidcError::LogoutTokenReplayed);
+        }
+        Ok(token)
     }
 
     /// Begins building an RP-initiated logout URL (OIDC RP-Initiated
@@ -1134,6 +1322,16 @@ pub(crate) async fn post_token_request<H: AsyncHttpClient + ?Sized>(
 }
 
 fn parse_token_error(resp: &crate::transport::http::HttpResponse) -> OidcError {
+    let (error, error_description) = parse_oauth_error(resp);
+    OidcError::TokenEndpoint {
+        status: resp.status,
+        error,
+        error_description,
+    }
+}
+
+/// Reads an RFC 6749 section 5.2 error body, or `invalid_response`.
+fn parse_oauth_error(resp: &crate::transport::http::HttpResponse) -> (String, Option<String>) {
     #[derive(serde::Deserialize)]
     struct ErrBody {
         error: String,
@@ -1141,16 +1339,8 @@ fn parse_token_error(resp: &crate::transport::http::HttpResponse) -> OidcError {
         error_description: Option<String>,
     }
     match serde_json::from_slice::<ErrBody>(&resp.body) {
-        Ok(body) if valid_provider_error_code(&body.error) => OidcError::TokenEndpoint {
-            status: resp.status,
-            error: body.error,
-            error_description: body.error_description,
-        },
-        _ => OidcError::TokenEndpoint {
-            status: resp.status,
-            error: "invalid_response".into(),
-            error_description: None,
-        },
+        Ok(body) if valid_provider_error_code(&body.error) => (body.error, body.error_description),
+        _ => ("invalid_response".into(), None),
     }
 }
 
@@ -1250,12 +1440,11 @@ impl<H: AsyncHttpClient + ?Sized> AsyncJwksFetcher for HttpJwksFetcher<H> {
                 .find(|(k, _)| k.eq_ignore_ascii_case("age"))
                 .and_then(|(_, v)| v.trim_ascii().parse().ok())
                 .map(std::time::Duration::from_secs);
-            Ok(FetchResponse {
-                body: resp.body,
-                cache_control,
-                expires,
-                age,
-            })
+            let mut response = FetchResponse::new(resp.body);
+            response.cache_control = cache_control;
+            response.expires = expires;
+            response.age = age;
+            Ok(response)
         })
     }
 }
@@ -3252,5 +3441,283 @@ mod tests {
             client.metadata().jwks_uri.as_url().as_str(),
             "https://idp.example.com/jwks"
         );
+    }
+
+    fn es256_key(kid: &str) -> jose4rs::jwk::JsonWebKey {
+        let mut key = jose4rs::jwk::JsonWebKeyGenerator::for_signature(
+            jose4rs::jws::AlgorithmIdentifier::EcdsaUsingP256CurveAndSha256,
+        )
+        .generate()
+        .unwrap();
+        key.set_key_id(kid);
+        key
+    }
+
+    #[tokio::test]
+    async fn private_key_jwt_signs_each_token_request() {
+        let client = Client::from_parts(
+            provider_metadata(),
+            ClientId::new("my-client").unwrap(),
+            Some(ClientSecret::new("secret").unwrap()),
+            Arc::new(MockHttp::new(vec![])),
+        )
+        .unwrap()
+        .with_private_key_jwt(PrivateKeyJwt::new(es256_key("client-key"), "ES256").unwrap());
+
+        let code = client
+            .exchange_code("code".into())
+            .await
+            .unwrap()
+            .redirect_uri("https://app.example.com/cb")
+            .build()
+            .unwrap();
+        let refresh = client
+            .exchange_refresh_token(RefreshToken::new("refresh-token").unwrap())
+            .await
+            .unwrap()
+            .build()
+            .unwrap();
+        let assertions: Vec<String> = [code, refresh]
+            .iter()
+            .map(|request| {
+                assert!(
+                    request
+                        .http
+                        .headers
+                        .iter()
+                        .all(|(name, _)| name != "Authorization")
+                );
+                let form: HashMap<String, String> =
+                    url::form_urlencoded::parse(request.http.body.as_deref().unwrap())
+                        .into_owned()
+                        .collect();
+                assert!(!form.contains_key("client_secret"));
+                form["client_assertion"].clone()
+            })
+            .collect();
+        assert_ne!(assertions[0], assertions[1]);
+    }
+
+    #[test]
+    fn token_auth_method_must_match_configured_credentials() {
+        let client = |secret: Option<&str>| {
+            Client::from_parts(
+                provider_metadata(),
+                ClientId::new("c").unwrap(),
+                secret.map(|secret| ClientSecret::new(secret).unwrap()),
+                Arc::new(MockHttp::new(vec![])),
+            )
+            .unwrap()
+        };
+        let with_key = || {
+            client(None)
+                .with_private_key_jwt(PrivateKeyJwt::new(es256_key("key"), "ES256").unwrap())
+        };
+        assert!(
+            client(None)
+                .with_token_auth_method(TokenAuthMethod::PrivateKeyJwt)
+                .is_err()
+        );
+        assert!(
+            client(Some("secret"))
+                .with_token_auth_method(TokenAuthMethod::PrivateKeyJwt)
+                .is_err()
+        );
+        for method in [
+            TokenAuthMethod::ClientSecretBasic,
+            TokenAuthMethod::ClientSecretPost,
+            TokenAuthMethod::None,
+        ] {
+            assert!(with_key().with_token_auth_method(method).is_err());
+        }
+        assert!(
+            with_key()
+                .with_token_auth_method(TokenAuthMethod::PrivateKeyJwt)
+                .is_ok()
+        );
+
+        let secret = Arc::new(StaticClientSecretProvider::new(
+            ClientSecret::new("secret").unwrap(),
+        ));
+        let client = with_key()
+            .with_client_secret_provider(TokenAuthMethod::ClientSecretPost, secret)
+            .unwrap();
+        assert!(client.private_key_jwt.is_none());
+        assert_eq!(
+            client.token_auth_method(),
+            TokenAuthMethod::ClientSecretPost
+        );
+    }
+
+    #[tokio::test]
+    async fn backchannel_logout_rejects_a_replayed_token() {
+        use jose4rs::jwx::{HeaderParameter, JsonWebStructure as _};
+
+        let key = es256_key("logout-key");
+        let jwks = jose4rs::jwk::JsonWebKeySet::from_keys(vec![key.clone()])
+            .to_json(jose4rs::jwk::OutputControlLevel::PublicOnly);
+        let http = Arc::new(MockHttp::new(vec![HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: jwks.into_bytes(),
+        }]));
+        let client = Client::from_parts(
+            provider_metadata(),
+            ClientId::new("my-client").unwrap(),
+            None,
+            http,
+        )
+        .unwrap()
+        .with_id_token_signing_alg("ES256")
+        .unwrap();
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut jws = jose4rs::jws::JsonWebSignature::new();
+        jws.set_algorithm(jose4rs::jws::AlgorithmIdentifier::EcdsaUsingP256CurveAndSha256);
+        jws.set_header(HeaderParameter::KeyId, "logout-key");
+        jws.set_header(HeaderParameter::Type, "logout+jwt");
+        jws.set_payload(
+            serde_json::json!({
+                "iss": "https://idp.example.com",
+                "aud": "my-client",
+                "iat": now,
+                "exp": now + 120,
+                "jti": "logout-1",
+                "sid": "session-1",
+                "events": { "http://schemas.openid.net/event/backchannel-logout": {} },
+            })
+            .to_string(),
+        );
+        let body = format!("logout_token={}", jws.compact_serialization(&key).unwrap());
+        let kv = crate::transport::kv::InMemoryKvStore::new();
+
+        let token = client
+            .verify_backchannel_logout(body.as_bytes(), &kv)
+            .await
+            .unwrap();
+        assert_eq!(token.session_id(), Some("session-1"));
+        assert!(matches!(
+            client.verify_backchannel_logout(body.as_bytes(), &kv).await,
+            Err(OidcError::LogoutTokenReplayed)
+        ));
+        assert!(matches!(
+            client
+                .verify_backchannel_logout(b"logout_token=", &kv)
+                .await,
+            Err(OidcError::InvalidLogoutRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn multi_tenant_discovery_accepts_the_template_and_refreshes_the_authority() {
+        let mut metadata = discovery_metadata(
+            "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+            "https://login.microsoftonline.com/common/discovery/v2.0/keys",
+        );
+        metadata["issuer"] = serde_json::json!("https://login.microsoftonline.com/{tenantid}/v2.0");
+        let authority: IssuerUrl = "https://login.microsoftonline.com/common/v2.0"
+            .parse()
+            .unwrap();
+
+        let strict = Client::discover(
+            authority.clone(),
+            ClientId::new("c").unwrap(),
+            None,
+            Arc::new(MockHttp::new(vec![json_response(&metadata)])),
+        )
+        .await;
+        assert!(matches!(strict, Err(OidcError::InvalidMetadata(_))));
+
+        let http = Arc::new(MockHttp::new(vec![
+            json_response(&metadata),
+            empty_jwks_response(),
+            json_response(&metadata),
+        ]));
+        let client = Client::discover_multi_tenant(
+            authority,
+            ClientId::new("c").unwrap(),
+            None,
+            http.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            client.verifier().issuer(),
+            "https://login.microsoftonline.com/{tenantid}/v2.0"
+        );
+        client.refresh_metadata().await.unwrap();
+        assert_eq!(
+            http.last_request.lock().unwrap().as_ref().unwrap().url,
+            "https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration"
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_uses_client_authentication_and_reports_errors() {
+        let mut metadata = provider_metadata();
+        metadata.revocation_endpoint = Some("https://idp.example.com/revoke".parse().unwrap());
+        let http = Arc::new(MockHttp::new(vec![
+            HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+            HttpResponse {
+                status: 400,
+                headers: Vec::new(),
+                body: br#"{"error":"unsupported_token_type"}"#.to_vec(),
+            },
+        ]));
+        let client = Client::from_parts(
+            metadata,
+            ClientId::new("my-client").unwrap(),
+            Some(ClientSecret::new("secret").unwrap()),
+            http.clone(),
+        )
+        .unwrap();
+
+        client
+            .revoke_refresh_token(&RefreshToken::new("refresh-token").unwrap())
+            .await
+            .unwrap();
+        let request = http.last_request.lock().unwrap().take().unwrap();
+        assert_eq!(request.url, "https://idp.example.com/revoke");
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Authorization" && value.starts_with("Basic "))
+        );
+        let form: HashMap<String, String> =
+            url::form_urlencoded::parse(request.body.as_deref().unwrap())
+                .into_owned()
+                .collect();
+        assert_eq!(form["token"], "refresh-token");
+        assert_eq!(form["token_type_hint"], "refresh_token");
+
+        let result = client
+            .revoke_access_token(&crate::types::AccessToken::new("access-token").unwrap())
+            .await;
+        assert!(matches!(
+            result,
+            Err(OidcError::TokenRevocation { status: 400, ref error, .. })
+                if error == "unsupported_token_type"
+        ));
+
+        let client = Client::from_parts(
+            provider_metadata(),
+            ClientId::new("c").unwrap(),
+            None,
+            Arc::new(MockHttp::new(vec![])),
+        )
+        .unwrap();
+        assert!(matches!(
+            client
+                .revoke_refresh_token(&RefreshToken::new("refresh-token").unwrap())
+                .await,
+            Err(OidcError::InvalidMetadata(_))
+        ));
     }
 }

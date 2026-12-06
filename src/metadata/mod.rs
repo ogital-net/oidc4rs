@@ -41,13 +41,16 @@ pub async fn discover<C>(issuer: IssuerUrl, http: &C) -> Result<ProviderMetadata
 where
     C: AsyncHttpClient + ?Sized,
 {
-    Ok(discover_with_cache(issuer, http).await?.metadata)
+    Ok(discover_with_cache(issuer, http, false).await?.metadata)
 }
 
 /// Fetches discovery metadata and retains its response cache headers.
+/// With `allow_tenant_template`, the document may name a Microsoft Entra ID
+/// tenant template that matches `issuer`.
 pub(crate) async fn discover_with_cache<C>(
     issuer: IssuerUrl,
     http: &C,
+    allow_tenant_template: bool,
 ) -> Result<DiscoveredMetadata, OidcError>
 where
     C: AsyncHttpClient + ?Sized,
@@ -85,7 +88,13 @@ where
         .map_err(|e| OidcError::InvalidMetadata(e.to_string()))?;
     metadata.validate()?;
 
-    if metadata.issuer != issuer {
+    if metadata.issuer != issuer
+        && !(allow_tenant_template
+            && crate::token::verify::matches_tenant_template(
+                metadata.issuer.as_str(),
+                issuer.as_str(),
+            ))
+    {
         return Err(OidcError::InvalidMetadata(format!(
             "issuer mismatch: expected {}, got {}",
             issuer, metadata.issuer

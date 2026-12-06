@@ -621,6 +621,7 @@ mod tests {
             end_session_endpoint: Some(
                 EndSessionUrl::from_str("https://op.example.com/logout").unwrap(),
             ),
+            revocation_endpoint: None,
             registration_endpoint: None,
             scopes_supported: None,
             response_types_supported: vec!["code".into()],

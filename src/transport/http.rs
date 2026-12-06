@@ -103,6 +103,9 @@ impl fmt::Debug for HttpResponse {
 /// (DNS, TCP, TLS, timeout) as `Err(OidcError::Http(_))`. HTTP status
 /// codes are part of the success path -- callers inspect
 /// `HttpResponse.status` to detect 4xx / 5xx.
+///
+/// Response bodies, including JWKS documents, are buffered and parsed in
+/// full, so implementations should cap the body size and request duration.
 pub trait AsyncHttpClient: Send + Sync {
     /// Sends the request and resolves to its response, including non-2xx statuses.
     ///

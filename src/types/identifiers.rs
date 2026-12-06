@@ -411,7 +411,7 @@ nonempty_string_newtype!(
 );
 
 /// Generates a url-safe base64 (no padding) string from `n` random bytes.
-fn random_url_safe(n: usize) -> String {
+pub(crate) fn random_url_safe(n: usize) -> String {
     let mut bytes = vec![0u8; n];
     fill_bytes(&mut bytes);
     base64_simd::URL_SAFE_NO_PAD.encode_to_string(&bytes)

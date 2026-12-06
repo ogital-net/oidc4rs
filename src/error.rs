@@ -62,6 +62,17 @@ pub enum OidcError {
         error_description: Option<String>,
     },
 
+    /// The revocation endpoint did not return HTTP 200.
+    #[error("token revocation error (status {status}): {error}")]
+    TokenRevocation {
+        /// HTTP response status.
+        status: u16,
+        /// Provider error code, or `invalid_response` for an unrecognized body.
+        error: String,
+        /// Optional provider-supplied diagnostic text.
+        error_description: Option<String>,
+    },
+
     /// The signed `UserInfo` response failed signature or claim validation.
     #[error("signed UserInfo validation failed: {0}")]
     InvalidUserInfoJwt(#[source] jose4rs::jwt::InvalidJwtError),
@@ -134,6 +145,18 @@ pub enum OidcError {
     /// The pending authorization request is dated in the future.
     #[error("pending authorization request timestamp is in the future")]
     PendingAuthorizationFromFuture,
+
+    /// The back-channel logout request is malformed.
+    #[error("invalid back-channel logout request: {0}")]
+    InvalidLogoutRequest(String),
+
+    /// The logout token failed signature or claim validation.
+    #[error("logout token validation failed: {0}")]
+    InvalidLogoutToken(#[source] jose4rs::jwt::InvalidJwtError),
+
+    /// A logout token with the same issuer and `jti` was already accepted.
+    #[error("logout token was already processed")]
+    LogoutTokenReplayed,
 }
 
 impl From<crate::transport::kv::KvError> for OidcError {
