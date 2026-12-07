@@ -44,7 +44,6 @@ httpdate = "1"
 http-auth = { version = "0.1.10", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
 url = "2"
 
 # Optional hyper-based `AsyncHttpClient` implementation, gated behind

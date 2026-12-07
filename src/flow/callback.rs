@@ -9,19 +9,15 @@
 //! and are performed by the `Client` completion methods.
 
 use std::collections::HashSet;
+use std::error::Error;
 use std::fmt;
 
-use thiserror::Error;
-
 /// A malformed, unbound, or rejected authorization response.
-#[derive(Error)]
 pub enum CallbackError {
     /// A parameter required for this authorization transaction is absent.
-    #[error("missing required parameter: {0}")]
     Missing(&'static str),
 
     /// A validated error response returned by the authorization server.
-    #[error("provider returned an error: {error} - {description:?}")]
     ProviderError {
         /// Provider error code.
         error: String,
@@ -36,19 +32,15 @@ pub enum CallbackError {
     },
 
     /// A response parameter name occurs more than once.
-    #[error("authorization response parameter appears more than once: {0}")]
     DuplicateParameter(String),
 
     /// Success and error response parameters occur in the same response.
-    #[error("authorization response contains both success and error parameters")]
     AmbiguousResponse,
 
     /// A parameter value violates its OAuth ABNF character set.
-    #[error("authorization response parameter has an invalid value: {0}")]
     InvalidParameter(&'static str),
 
     /// The RFC 9207 issuer does not exactly match the expected issuer.
-    #[error("authorization response issuer mismatch: expected {expected}, got {actual}")]
     IssuerMismatch {
         /// Issuer expected from configuration.
         expected: String,
@@ -57,25 +49,62 @@ pub enum CallbackError {
     },
 
     /// The echoed state does not match the saved transaction.
-    #[error("authorization response state does not match the pending request")]
     StateMismatch,
 
     /// The current browser session did not start the pending request.
-    #[error("authorization response belongs to a different browser session")]
     SessionMismatch,
 
     /// The selected client or issuer did not initiate the pending request.
-    #[error("pending request belongs to a different issuer or client")]
     ClientMismatch,
 
     /// The callback route does not match the registered URI used at login.
-    #[error("authorization response arrived at a different redirect URI")]
     RedirectUriMismatch,
 
     /// The form-encoded response is malformed.
-    #[error("failed to parse redirect: {0}")]
     Parse(String),
 }
+
+impl fmt::Display for CallbackError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(name) => write!(formatter, "missing required parameter: {name}"),
+            Self::ProviderError {
+                error, description, ..
+            } => write!(
+                formatter,
+                "provider returned an error: {error} - {description:?}"
+            ),
+            Self::DuplicateParameter(name) => write!(
+                formatter,
+                "authorization response parameter appears more than once: {name}"
+            ),
+            Self::AmbiguousResponse => formatter
+                .write_str("authorization response contains both success and error parameters"),
+            Self::InvalidParameter(name) => write!(
+                formatter,
+                "authorization response parameter has an invalid value: {name}"
+            ),
+            Self::IssuerMismatch { expected, actual } => write!(
+                formatter,
+                "authorization response issuer mismatch: expected {expected}, got {actual}"
+            ),
+            Self::StateMismatch => formatter
+                .write_str("authorization response state does not match the pending request"),
+            Self::SessionMismatch => {
+                formatter.write_str("authorization response belongs to a different browser session")
+            }
+            Self::ClientMismatch => {
+                formatter.write_str("pending request belongs to a different issuer or client")
+            }
+            Self::RedirectUriMismatch => {
+                formatter.write_str("authorization response arrived at a different redirect URI")
+            }
+            Self::Parse(message) => write!(formatter, "failed to parse redirect: {message}"),
+        }
+    }
+}
+
+impl Error for CallbackError {}
 
 impl fmt::Debug for CallbackError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

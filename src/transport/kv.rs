@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::error::Error;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -16,16 +18,27 @@ use std::time::{Duration, Instant};
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Errors returned by [`AsyncKvStore`] implementations.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum KvError {
     /// A zero or unrepresentable expiration was requested.
-    #[error("time-to-live must be greater than zero and representable")]
     InvalidTtl,
 
     /// The backing store could not complete the operation.
-    #[error("storage backend error: {0}")]
     Storage(String),
 }
+
+impl fmt::Display for KvError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTtl => {
+                formatter.write_str("time-to-live must be greater than zero and representable")
+            }
+            Self::Storage(message) => write!(formatter, "storage backend error: {message}"),
+        }
+    }
+}
+
+impl Error for KvError {}
 
 /// Async key-value store for short-lived, single-use values.
 ///
