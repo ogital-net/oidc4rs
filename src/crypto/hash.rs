@@ -24,9 +24,11 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; SHA256_OUTPUT_LEN] {
     let mut out = [0u8; SHA256_OUTPUT_LEN];
 
     // SAFETY: `data` remains readable and `out` remains writable for
-    // the call; `SHA256` writes exactly `SHA256_OUTPUT_LEN` bytes.
-    let out_ptr = unsafe { ffi::SHA256(data.as_ptr(), data.len(), out.as_mut_ptr()) };
-    assert!(!out_ptr.is_null(), "SHA256 returned NULL");
+    // the call; `SHA256` writes exactly `SHA256_OUTPUT_LEN` bytes and
+    // unconditionally returns `out` in both aws-lc and BoringSSL.
+    unsafe {
+        ffi::SHA256(data.as_ptr(), data.len(), out.as_mut_ptr());
+    }
 
     out
 }
@@ -36,9 +38,11 @@ pub(crate) fn sha384(data: &[u8]) -> [u8; SHA384_OUTPUT_LEN] {
     let mut out = [0u8; SHA384_OUTPUT_LEN];
 
     // SAFETY: `data` remains readable and `out` remains writable for
-    // the call; `SHA384` writes exactly `SHA384_OUTPUT_LEN` bytes.
-    let out_ptr = unsafe { ffi::SHA384(data.as_ptr(), data.len(), out.as_mut_ptr()) };
-    assert!(!out_ptr.is_null(), "SHA384 returned NULL");
+    // the call; `SHA384` writes exactly `SHA384_OUTPUT_LEN` bytes and
+    // unconditionally returns `out` in both aws-lc and BoringSSL.
+    unsafe {
+        ffi::SHA384(data.as_ptr(), data.len(), out.as_mut_ptr());
+    }
 
     out
 }
@@ -48,9 +52,11 @@ pub(crate) fn sha512(data: &[u8]) -> [u8; SHA512_OUTPUT_LEN] {
     let mut out = [0u8; SHA512_OUTPUT_LEN];
 
     // SAFETY: `data` remains readable and `out` remains writable for
-    // the call; `SHA512` writes exactly `SHA512_OUTPUT_LEN` bytes.
-    let out_ptr = unsafe { ffi::SHA512(data.as_ptr(), data.len(), out.as_mut_ptr()) };
-    assert!(!out_ptr.is_null(), "SHA512 returned NULL");
+    // the call; `SHA512` writes exactly `SHA512_OUTPUT_LEN` bytes and
+    // unconditionally returns `out` in both aws-lc and BoringSSL.
+    unsafe {
+        ffi::SHA512(data.as_ptr(), data.len(), out.as_mut_ptr());
+    }
 
     out
 }
